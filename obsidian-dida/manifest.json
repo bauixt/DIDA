@@ -1,0 +1,9 @@
+{
+  "id": "dida-calendar-memo",
+  "name": "滴答日历与便签",
+  "version": "0.2.6",
+  "minAppVersion": "1.5.0",
+  "description": "类滴答清单的月历/周历视图与便签（兼容 Tasks 插件语法，数据全透明）",
+  "author": "",
+  "isDesktopOnly": false
+}
