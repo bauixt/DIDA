@@ -7,9 +7,10 @@
 [![后端](https://img.shields.io/badge/backend-Tauri%202%20%2B%20Rust-ffc131)](https://v2.tauri.app/)
 [![前端](https://img.shields.io/badge/frontend-TypeScript%20%2B%20CodeMirror%206-3178c6)](https://codemirror.net/)
 
-·![[attachment/Pasted image 20261221162058.png]]
+![便签浮窗叠在桌面壁纸上](docs/float-wallpaper.png)
 
-![[attachment/Pasted image 20261221162350.png]]
+![便签浮窗叠在浏览器上](docs/float-browser.png)
+
 ## 功能特性
 
 ### 便签浮窗
