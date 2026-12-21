@@ -17,6 +17,8 @@ pub struct LookHint {
 pub struct Settings {
 	/// 数据根目录（首次启动选择）
 	pub data_root: String,
+	/// 历史打开过的数据根目录（最近在前，供快捷切换；删除仅移出列表，不动文件夹）
+	pub data_root_history: Vec<String>,
 	/// 全局快捷键：便签浮窗显隐
 	pub global_toggle_hotkey: String,
 	/// 全局快捷键：快捷新建便签
@@ -29,6 +31,8 @@ pub struct Settings {
 	pub last_float_memo: String,
 	/// 最近一次使用的外观（新便签沿用）
 	pub last_look: LookHint,
+	/// 最近一次关闭的浮窗位置：全新便签的默认落点（其次才是屏幕靠右居中）
+	pub last_closed_bounds: Option<Bounds>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -44,12 +48,14 @@ impl Default for Settings {
 	fn default() -> Self {
 		Self {
 			data_root: String::new(),
+			data_root_history: Vec::new(),
 			global_toggle_hotkey: "Alt+Shift+Q".into(),
 			global_new_memo_hotkey: "Alt+Shift+N".into(),
 			theme: "system".into(),
 			float_bounds: HashMap::new(),
 			last_float_memo: String::new(),
 			last_look: LookHint::default(),
+			last_closed_bounds: None,
 		}
 	}
 }
@@ -69,5 +75,17 @@ impl Settings {
 		if let Ok(json) = serde_json::to_string_pretty(self) {
 			let _ = fs::write(path, json);
 		}
+	}
+
+	/// 把当前 data_root 记入历史（最近在前、去重、上限 10 条）。
+	/// 在一切设置 data_root 的入口调用（选目录、历史切换、首次启动）。
+	pub fn touch_root_history(&mut self) {
+		if self.data_root.is_empty() {
+			return;
+		}
+		self.data_root_history
+			.retain(|p| !p.eq_ignore_ascii_case(&self.data_root));
+		self.data_root_history.insert(0, self.data_root.clone());
+		self.data_root_history.truncate(10);
 	}
 }

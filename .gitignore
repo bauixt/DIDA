@@ -25,10 +25,10 @@ obsidian-dida/scripts/.tmp-*.cjs
 .vscode/
 
 # ===== 个人文件（不推送） =====
+.workbuddy/
 .obsidian/
 attachment/
 Notes/
 备忘录.md
 需规-V1.md
-开发注意事项.md
 滴答便签与日历视图-调研报告.md

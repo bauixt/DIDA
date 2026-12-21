@@ -39,11 +39,14 @@ export function parseTaskLine(
 		lineIndex,
 		title,
 		done: m[2].toLowerCase() === "x",
+		status: m[2].toLowerCase() === "x" ? "已完成" : "未开始",
 		dueDate: due ? due[1] : null,
 		startTime: time ? time[2] : null,
 		endTime: time && time[3] ? time[3] : null,
 		completionDate: doneMark ? doneMark[1] : null,
 		listName,
+		rawLine: line,
+		kind: "line",
 	};
 }
 
@@ -73,11 +76,15 @@ export function buildTaskLine(
 		lineIndex: -1,
 		title,
 		done: false,
+		status: "未开始",
 		dueDate,
 		startTime,
 		endTime,
 		completionDate: null,
 		listName: "",
+		// 该对象只是 serializeTask 的载体，不进索引、不走写路径，rawLine 无实际含义
+		rawLine: "",
+		kind: "line",
 	});
 }
 

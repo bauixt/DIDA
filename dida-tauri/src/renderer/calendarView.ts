@@ -5,9 +5,8 @@
  * 支持：快速新建、勾选完成、弹层编辑、拖拽改期/改时间、隐藏已完成。
  */
 import type { TaskItem } from "../shared/types";
-import { fmtDate, listColor, todayStr } from "../shared/types";
+import { fmtDate, isTaskEnded, listColor, MEMO_STATUSES, todayStr } from "../shared/types";
 import {
-	buildTaskLine,
 	serializeTask,
 	toggledLine,
 	withDueDate,
@@ -26,8 +25,29 @@ import { TaskIndexFs } from "./taskIndexFs";
 const MAX_CHIPS_PER_DAY = 3;
 const WEEKDAY_CN = ["一", "二", "三", "四", "五", "六", "日"];
 
-type PopupState = { task: TaskItem; x: number; y: number } | null;
+type PopupState = {
+	task: TaskItem;
+	x: number;
+	y: number;
+	/** 卡片任务正文（任务行之外的描述文字）；非卡片任务为 undefined */
+	body?: string;
+	/** 正文异步加载中（加载完成前文本框禁用） */
+	bodyLoading?: boolean;
+} | null;
 type ViewMode = "month" | "week";
+
+/**
+ * 鼠标拖拽改期状态（自绘 ghost，不用 HTML5 原生拖放——
+ * WebView2 里 dragstart/dragover 能触发但 drop 不落盘，实测不可靠）。
+ */
+type DragState = {
+	task: TaskItem;
+	ghost: HTMLElement;
+	startX: number;
+	startY: number;
+	moved: boolean;
+	target: { el: HTMLElement; dateStr: string; kind: "month" | "timed" | "allday" } | null;
+};
 
 /** 极简 DOM 助手（替代 Obsidian 的 createDiv/createEl） */
 function div(parent: HTMLElement, cls?: string, text?: string): HTMLElement {
@@ -61,6 +81,9 @@ export class CalendarView {
 	private popup: PopupState = null;
 	private unsub: (() => void) | null = null;
 	private nowTimer: ReturnType<typeof setInterval> | null = null;
+	private drag: DragState | null = null;
+	/** 拖拽结束后抑制紧随其后的 click（否则会误触编辑弹层） */
+	private justDragged = false;
 
 	constructor(root: HTMLElement, index: TaskIndexFs) {
 		this.root = root;
@@ -193,10 +216,10 @@ export class CalendarView {
 
 	private renderDayTasks(cell: HTMLElement, dateStr: string): void {
 		let tasks = this.index.getTasksForDate(dateStr);
-		if (!this.showCompleted) tasks = tasks.filter((t) => !t.done);
-		// 排序：未完成在前，定时任务按时间排
+		if (!this.showCompleted) tasks = tasks.filter((t) => !isTaskEnded(t));
+		// 排序：未结束在前，定时任务按时间排
 		tasks = [...tasks].sort((a, b) => {
-			if (a.done !== b.done) return a.done ? 1 : -1;
+			if (isTaskEnded(a) !== isTaskEnded(b)) return isTaskEnded(a) ? 1 : -1;
 			return (a.startTime || "99:99").localeCompare(b.startTime || "99:99");
 		});
 
@@ -206,9 +229,9 @@ export class CalendarView {
 		if (hidden > 0) div(cell, "dida-cal-more", `+${hidden}`);
 	}
 
+	/** 任务条（月视图格子内 / 周视图全天区共用） */
 	private renderChip(cell: HTMLElement, task: TaskItem): void {
-		const chip = div(cell, "dida-cal-chip" + (task.done ? " is-done" : ""));
-		chip.draggable = true;
+		const chip = div(cell, "dida-cal-chip" + (isTaskEnded(task) ? " is-done" : ""));
 		chip.dataset.taskId = task.id;
 		chip.style.setProperty("--list-color", listColor(task.listName));
 
@@ -224,19 +247,142 @@ export class CalendarView {
 		const title = span(chip, "dida-cal-chiptitle", timeLabel + task.title);
 		title.title = task.title;
 
-		// 点击 → 编辑弹层
+		// 点击 → 编辑弹层（拖拽刚结束时抑制）
 		chip.onclick = (e) => {
-			e.stopPropagation();
-			const rect = this.root.getBoundingClientRect();
-			this.popup = { task, x: e.clientX - rect.left, y: e.clientY - rect.top };
-			this.render();
+			if (this.justDragged) return;
+			this.openPopup(task, e);
 		};
 
-		// 拖拽改期
-		chip.ondragstart = (e) => {
-			e.dataTransfer?.setData("text/dida-task-id", task.id);
-			if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-		};
+		// 鼠标拖拽改期
+		this.attachDrag(chip, task);
+	}
+
+	// ---------- 鼠标拖拽改期（自绘 ghost；WebView2 原生 HTML5 拖放 drop 不可靠） ----------
+
+	private attachDrag(el: HTMLElement, task: TaskItem): void {
+		el.addEventListener("mousedown", (e) => {
+			if (e.button !== 0 || this.drag) return;
+			const startX = e.clientX;
+			const startY = e.clientY;
+			const state: DragState = {
+				task,
+				ghost: null as unknown as HTMLElement,
+				startX,
+				startY,
+				moved: false,
+				target: null,
+			};
+			this.drag = state;
+
+			const onMove = (ev: MouseEvent) => {
+				if (this.drag !== state) return;
+				if (!state.moved) {
+					if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
+					state.moved = true;
+					state.ghost = this.makeDragGhost(el);
+					document.body.classList.add("dida-dragging");
+				}
+				ev.preventDefault();
+				state.ghost.style.left = `${ev.clientX + 10}px`;
+				state.ghost.style.top = `${ev.clientY + 10}px`;
+				this.updateDragTarget(ev.clientX, ev.clientY);
+			};
+			const teardown = () => {
+				document.removeEventListener("mousemove", onMove);
+				document.removeEventListener("mouseup", onUp);
+				document.removeEventListener("mouseleave", onLeave);
+				document.body.classList.remove("dida-dragging");
+			};
+			// 松开/离开：按落点结算；未过拖动阈值则视为普通点击
+			const onUp = (ev: MouseEvent) => {
+				teardown();
+				if (this.drag !== state) return;
+				this.drag = null;
+				const wasMoved = state.moved;
+				if (wasMoved) {
+					state.ghost.remove();
+					this.justDragged = true;
+					setTimeout(() => (this.justDragged = false), 300);
+					this.updateDragTarget(ev.clientX, ev.clientY);
+				}
+				this.clearDragTarget();
+				if (wasMoved) this.dropDrag(state.task, ev.clientX, ev.clientY);
+			};
+			const onLeave = () => {
+				teardown();
+				if (this.drag !== state) return;
+				this.drag = null;
+				if (state.moved) state.ghost.remove();
+				this.clearDragTarget();
+			};
+			document.addEventListener("mousemove", onMove);
+			document.addEventListener("mouseup", onUp);
+			document.addEventListener("mouseleave", onLeave);
+		});
+	}
+
+	/** 拖拽浮影：克隆任务条本体，固定定位、不挡指针 */
+	private makeDragGhost(el: HTMLElement): HTMLElement {
+		const ghost = el.cloneNode(true) as HTMLElement;
+		ghost.classList.add("dida-drag-ghost");
+		ghost.removeAttribute("title");
+		ghost.style.width = `${el.getBoundingClientRect().width}px`;
+		document.body.appendChild(ghost);
+		return ghost;
+	}
+
+	/** 指针下的落点：全天区 > 周视图时间列 > 月视图格子 */
+	private hitDragTarget(x: number, y: number): DragState["target"] {
+		const hit = document.elementFromPoint(x, y) as HTMLElement | null;
+		if (!hit) return null;
+		const allday = hit.closest<HTMLElement>(".dida-week-allday-cell");
+		if (allday?.dataset.date) return { el: allday, dateStr: allday.dataset.date, kind: "allday" };
+		const col = hit.closest<HTMLElement>(".dida-week-col");
+		if (col?.dataset.date) return { el: col, dateStr: col.dataset.date, kind: "timed" };
+		const day = hit.closest<HTMLElement>(".dida-cal-day");
+		if (day?.dataset.date) return { el: day, dateStr: day.dataset.date, kind: "month" };
+		return null;
+	}
+
+	private updateDragTarget(x: number, y: number): void {
+		const state = this.drag;
+		if (!state) return;
+		const found = this.hitDragTarget(x, y);
+		if (state.target?.el === found?.el) return;
+		this.clearDragTarget();
+		state.target = found;
+		if (found) found.el.classList.add("is-drop-target");
+	}
+
+	private clearDragTarget(): void {
+		this.root
+			.querySelectorAll(".is-drop-target")
+			.forEach((el) => el.classList.remove("is-drop-target"));
+		if (this.drag) this.drag.target = null;
+	}
+
+	/** 落点结算：月格子只改日期；全天区清时段；时间列按纵坐标定新时段 */
+	private dropDrag(task: TaskItem, x: number, y: number): void {
+		const target = this.hitDragTarget(x, y);
+		if (!target) return;
+		// 用最新任务数据落盘（拖拽期间文件可能已被其他窗口改过）
+		const fresh = this.index.getAllTasks().find((t) => t.id === task.id) ?? task;
+		if (target.kind === "month") {
+			if (fresh.dueDate !== target.dateStr) {
+				if (fresh.kind === "memo") {
+					void this.index.updateMemoTask(fresh, { due: target.dateStr });
+				} else {
+					void this.index.updateTask(fresh, withDueDate(serializeTask(fresh), target.dateStr));
+				}
+			}
+		} else if (target.kind === "allday") {
+			void this.moveTask(fresh, target.dateStr, null, null);
+		} else {
+			const rect = target.el.getBoundingClientRect();
+			const hour = Math.max(0, Math.min(23, Math.floor((y - rect.top) / HOUR_H)));
+			const range = droppedTimeRange(fresh, hour);
+			void this.moveTask(fresh, target.dateStr, range.startTime, range.endTime);
+		}
 	}
 
 	private attachCellInteractions(cell: HTMLElement, dateStr: string): void {
@@ -245,24 +391,6 @@ export class CalendarView {
 			if (e.target !== cell && !(e.target as HTMLElement).classList.contains("dida-cal-daynum"))
 				return;
 			this.openQuickAdd(cell, dateStr);
-		};
-
-		cell.ondragover = (e) => {
-			if (e.dataTransfer?.types.includes("text/dida-task-id")) {
-				e.preventDefault();
-				cell.classList.add("is-drop-target");
-			}
-		};
-		cell.ondragleave = () => cell.classList.remove("is-drop-target");
-		cell.ondrop = (e) => {
-			e.preventDefault();
-			cell.classList.remove("is-drop-target");
-			const taskId = e.dataTransfer?.getData("text/dida-task-id");
-			if (!taskId) return;
-			const task = this.index.getAllTasks().find((t) => t.id === taskId);
-			if (task && task.dueDate !== dateStr) {
-				void this.index.updateTask(task, withDueDate(serializeTask(task), dateStr));
-			}
 		};
 	}
 
@@ -282,7 +410,7 @@ export class CalendarView {
 			committed = true;
 			const title = input.value.trim();
 			if (title) {
-				await this.index.createTaskFile(title, buildTaskLine(title, dateStr));
+				await this.index.createMemoTaskFile(title, dateStr, null, null);
 			} else {
 				box.remove();
 			}
@@ -300,9 +428,36 @@ export class CalendarView {
 
 	// ---------- 弹层编辑 ----------
 
+	/** 打开任务弹层；便签任务 / 卡片任务均异步载入正文（frontmatter 之后的 Markdown） */
+	private openPopup(task: TaskItem, e: MouseEvent): void {
+		e.stopPropagation();
+		const rect = this.root.getBoundingClientRect();
+		// 便签任务与卡片任务（整个文件 = 这张任务）都可在弹层里直接编辑正文
+		const editable = task.kind === "memo" || this.index.isCardTask(task);
+		this.popup = {
+			task,
+			x: e.clientX - rect.left,
+			y: e.clientY - rect.top,
+			body: editable ? "" : undefined,
+			bodyLoading: editable,
+		};
+		this.render();
+		if (editable) {
+			const reader =
+				task.kind === "memo" ? this.index.readMemoBody(task) : this.index.readCardBody(task);
+			void reader.then((body) => {
+				const p = this.popup;
+				if (!p || p.task.id !== task.id || !p.bodyLoading) return;
+				p.body = body ?? "";
+				p.bodyLoading = false;
+				this.render();
+			});
+		}
+	}
+
 	private renderPopup(root: HTMLElement): void {
 		if (!this.popup) return;
-		const { task, x, y } = this.popup;
+		const { task, x, y, body, bodyLoading } = this.popup;
 
 		const overlay = div(root, "dida-cal-popup-overlay");
 		overlay.onclick = () => {
@@ -311,6 +466,8 @@ export class CalendarView {
 		};
 
 		const card = div(overlay, "dida-cal-popup");
+		// 卡片内的点击（输入框/文本框/按钮）不得冒泡到遮罩，否则点一下就关
+		card.onclick = (e) => e.stopPropagation();
 		const width = 280;
 		card.style.left = `${Math.max(8, Math.min(x, root.clientWidth - width - 8))}px`;
 		card.style.top = `${Math.max(8, y - 20)}px`;
@@ -336,19 +493,97 @@ export class CalendarView {
 		dateInput.value = task.dueDate || "";
 		dateRow.appendChild(dateInput);
 
+		// 便签任务：四态选择器 + 时间段 + 正文编辑；
+		// 卡片任务（文件名 = 任务名）：可编辑正文；内嵌在笔记里的任务给出提示
+		let bodyInput: HTMLTextAreaElement | null = null;
+		let statusSelect: HTMLSelectElement | null = null;
+		let timeStartInput: HTMLInputElement | null = null;
+		let timeEndInput: HTMLInputElement | null = null;
+		const makeBodyInput = (): void => {
+			const bodyRow = div(card, "dida-cal-popup-row");
+			bodyInput = document.createElement("textarea");
+			bodyInput.className = "dida-cal-popup-body";
+			bodyInput.rows = 4;
+			bodyInput.value = body ?? "";
+			if (bodyLoading) {
+				bodyInput.disabled = true;
+				bodyInput.placeholder = "加载中…";
+			} else {
+				bodyInput.placeholder = "正文（Markdown）…";
+			}
+			bodyRow.appendChild(bodyInput);
+		};
+		if (task.kind === "memo") {
+			const statusRow = div(card, "dida-cal-popup-row");
+			span(statusRow, undefined, "状态");
+			statusSelect = document.createElement("select");
+			for (const s of MEMO_STATUSES) {
+				const opt = document.createElement("option");
+				opt.value = s;
+				opt.textContent = s;
+				if (s === task.status) opt.selected = true;
+				statusSelect.appendChild(opt);
+			}
+			statusRow.appendChild(statusSelect);
+
+			const timeRow = div(card, "dida-cal-popup-row");
+			span(timeRow, undefined, "⏰");
+			timeStartInput = document.createElement("input");
+			timeStartInput.type = "time";
+			timeStartInput.value = task.startTime || "";
+			timeRow.appendChild(timeStartInput);
+			span(timeRow, undefined, "—");
+			timeEndInput = document.createElement("input");
+			timeEndInput.type = "time";
+			timeEndInput.value = task.endTime || "";
+			timeRow.appendChild(timeEndInput);
+
+			makeBodyInput();
+		} else if (this.index.isCardTask(task)) {
+			makeBodyInput();
+		} else {
+			div(card, "dida-cal-popup-hint", "该任务内嵌在笔记文件中，正文请直接编辑对应笔记。");
+		}
+
 		const doSave = () => {
 			const newTitle = titleInput.value.trim() || task.title;
-			const newLine = withDueDate(
-				withTitle(task, newTitle),
-				dateInput.value || task.dueDate || todayStr()
-			);
 			void (async () => {
-				// 先按旧路径改行，再同步改文件名（文件名 = 任务名的卡片式任务）
-				const ok = await this.index.updateTask(task, newLine);
-				if (ok) await this.index.renameCardFileIfMatches(task, newTitle);
+				let ok: boolean;
+				if (task.kind === "memo") {
+					// 便签任务：写 frontmatter（due/time/status）＋正文，标题改名走文件重命名
+					const due = dateInput.value || task.dueDate || todayStr();
+					let time = "";
+					if (timeStartInput?.value && timeEndInput?.value) {
+						time = `${timeStartInput.value}-${timeEndInput.value}`;
+					}
+					const status = statusSelect ? statusSelect.value : task.status;
+					ok = await this.index.updateMemoTask(task, {
+						due,
+						time,
+						status,
+						body: bodyInput?.value,
+					});
+					if (ok) await this.index.renameCardFileIfMatches(task, newTitle);
+				} else {
+					const newLine = withDueDate(
+						withTitle(task, newTitle),
+						dateInput.value || task.dueDate || todayStr()
+					);
+					if (bodyInput) {
+						// 卡片任务：任务行 + 正文一次落盘
+						ok = await this.index.updateCard(task, newLine, bodyInput.value);
+					} else {
+						ok = await this.index.updateTask(task, newLine);
+					}
+					// 先按旧路径改行，再同步改文件名（文件名 = 任务名的卡片式任务）
+					if (ok) await this.index.renameCardFileIfMatches(task, newTitle);
+				}
 				this.popup = null;
 				this.render();
-				if (!ok) window.alert("任务行已变化，保存失败，请重试");
+				if (!ok)
+					window.alert(
+						task.kind === "memo" ? "便签属性已变化，保存失败，请重试" : "任务行已变化，保存失败，请重试"
+					);
 			})();
 		};
 
@@ -371,13 +606,30 @@ export class CalendarView {
 			if (e.key === "Enter") doSave();
 			e.stopPropagation();
 		};
+		timeStartInput?.addEventListener("keydown", (e) => {
+			if (e.key === "Enter") doSave();
+			e.stopPropagation();
+		});
+		timeEndInput?.addEventListener("keydown", (e) => {
+			if (e.key === "Enter") doSave();
+			e.stopPropagation();
+		});
 
 		titleInput.focus();
 		titleInput.select();
 	}
 
 	private async toggleTask(task: TaskItem): Promise<void> {
-		const line = toggledLine(serializeTask(task), todayStr());
+		if (task.kind === "memo") {
+			// 便签任务：圆圈 = 快捷切「完成/未完成」（done ↔ todo）
+			const next = task.status === "已完成" ? "未开始" : "已完成";
+			const ok = await this.index.updateMemoTask(task, { status: next });
+			if (!ok) window.alert("便签属性已变化，操作失败，请刷新后重试");
+			return;
+		}
+		// 基于原始行切换完成态：重建行（serializeTask）会丢失用户手写的格式
+		// （多余空格、字段顺序），且原始行本身就是行级写保护的校验基准
+		const line = toggledLine(task.rawLine, todayStr());
 		const ok = await this.index.updateTask(task, line);
 		if (!ok) window.alert("任务行已变化，操作失败，请刷新后重试");
 	}
@@ -408,8 +660,8 @@ export class CalendarView {
 			const cell = div(allDayRow, "dida-week-allday-cell");
 			cell.dataset.date = dateStr;
 			let tasks = this.index.getTasksForDate(dateStr).filter((t) => !t.startTime);
-			if (!this.showCompleted) tasks = tasks.filter((t) => !t.done);
-			tasks = [...tasks].sort((a, b) => Number(a.done) - Number(b.done));
+			if (!this.showCompleted) tasks = tasks.filter((t) => !isTaskEnded(t));
+			tasks = [...tasks].sort((a, b) => Number(isTaskEnded(a)) - Number(isTaskEnded(b)));
 			for (const t of tasks) this.renderChip(cell, t);
 			this.attachAllDayInteractions(cell, dateStr);
 		}
@@ -429,12 +681,9 @@ export class CalendarView {
 				const hour = h;
 				slot.onclick = () => this.openWeekQuickAdd(col, dateStr, hour);
 			}
-			// 拖拽落点挂在列上（任务块覆盖在槽上，事件冒泡不到槽）：
-			// 纵向位置决定新时间，横向所在列决定新日期
-			this.attachColumnDrop(col, dateStr);
 			// 定时任务块（重叠任务分栏并排）
 			let dayTasks = this.index.getTasksForDate(dateStr);
-			if (!this.showCompleted) dayTasks = dayTasks.filter((t) => !t.done);
+			if (!this.showCompleted) dayTasks = dayTasks.filter((t) => !isTaskEnded(t));
 			for (const b of layoutTimedTasks(dayTasks)) this.renderWeekBlock(col, b);
 			// 当前时间红线
 			if (dateStr === today) {
@@ -450,8 +699,7 @@ export class CalendarView {
 
 	private renderWeekBlock(col: HTMLElement, b: WeekBlockLayout): void {
 		const { task } = b;
-		const block = div(col, "dida-week-block" + (task.done ? " is-done" : ""));
-		block.draggable = true;
+		const block = div(col, "dida-week-block" + (isTaskEnded(task) ? " is-done" : ""));
 		block.dataset.taskId = task.id;
 		block.title = task.title;
 		const laneW = 100 / b.lanes;
@@ -475,62 +723,17 @@ export class CalendarView {
 		div(block, "dida-week-blocktitle", task.title);
 
 		block.onclick = (e) => {
-			e.stopPropagation();
-			const rect = this.root.getBoundingClientRect();
-			this.popup = { task, x: e.clientX - rect.left, y: e.clientY - rect.top };
-			this.render();
+			if (this.justDragged) return;
+			this.openPopup(task, e);
 		};
-		block.ondragstart = (e) => {
-			e.dataTransfer?.setData("text/dida-task-id", task.id);
-			if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
-		};
+		this.attachDrag(block, task);
 	}
 
-	/** 列级拖拽落点：纵坐标 → 小时，列 → 日期 */
-	private attachColumnDrop(col: HTMLElement, dateStr: string): void {
-		col.ondragover = (e) => {
-			if (e.dataTransfer?.types.includes("text/dida-task-id")) {
-				e.preventDefault();
-				col.classList.add("is-drop-target");
-			}
-		};
-		col.ondragleave = (e) => {
-			// 子元素间移动不取消高亮
-			if (e.relatedTarget && col.contains(e.relatedTarget as Node)) return;
-			col.classList.remove("is-drop-target");
-		};
-		col.ondrop = (e) => {
-			e.preventDefault();
-			col.classList.remove("is-drop-target");
-			const taskId = e.dataTransfer?.getData("text/dida-task-id");
-			const task = this.index.getAllTasks().find((t) => t.id === taskId);
-			if (!task) return;
-			const y = e.clientY - col.getBoundingClientRect().top;
-			const hour = Math.max(0, Math.min(23, Math.floor(y / HOUR_H)));
-			const range = droppedTimeRange(task, hour);
-			void this.moveTask(task, dateStr, range.startTime, range.endTime);
-		};
-	}
-
-	/** 全天区：点击空白快建（不带时段）；拖入转为全天任务 */
+	/** 全天区：点击空白快建（不带时段） */
 	private attachAllDayInteractions(cell: HTMLElement, dateStr: string): void {
 		cell.onclick = (e) => {
 			if (e.target !== cell) return;
 			this.openQuickAdd(cell, dateStr);
-		};
-		cell.ondragover = (e) => {
-			if (e.dataTransfer?.types.includes("text/dida-task-id")) {
-				e.preventDefault();
-				cell.classList.add("is-drop-target");
-			}
-		};
-		cell.ondragleave = () => cell.classList.remove("is-drop-target");
-		cell.ondrop = (e) => {
-			e.preventDefault();
-			cell.classList.remove("is-drop-target");
-			const taskId = e.dataTransfer?.getData("text/dida-task-id");
-			const task = this.index.getAllTasks().find((t) => t.id === taskId);
-			if (task) void this.moveTask(task, dateStr, null, null);
 		};
 	}
 
@@ -552,7 +755,7 @@ export class CalendarView {
 			committed = true;
 			const title = input.value.trim();
 			if (title) {
-				await this.index.createTaskFile(title, buildTaskLine(title, dateStr, startTime, endTime));
+				await this.index.createMemoTaskFile(title, dateStr, startTime, endTime);
 			} else {
 				box.remove();
 			}
@@ -581,6 +784,12 @@ export class CalendarView {
 			task.endTime === endTime
 		)
 			return;
+		if (task.kind === "memo") {
+			const time = startTime && endTime ? `${startTime}-${endTime}` : "";
+			const ok = await this.index.updateMemoTask(task, { due: dateStr, time });
+			if (!ok) window.alert("便签属性已变化，移动失败，请重试");
+			return;
+		}
 		const line = serializeTask({ ...task, dueDate: dateStr, startTime, endTime });
 		const ok = await this.index.updateTask(task, line);
 		if (!ok) window.alert("任务行已变化，移动失败，请重试");

@@ -14,6 +14,8 @@ interface FloatData {
 	color: string;
 	opacity: number;
 	body: string;
+	/** 任务状态（空 = 未设置，按默认「进行中」显示） */
+	status: string;
 }
 
 const win = getCurrentWindow();
@@ -83,6 +85,19 @@ function parseFmLook(raw: string): { color?: string; opacity?: number } {
 		}
 	}
 	return out;
+}
+
+/** 只取 status 键（外部修改轮询用） */
+function parseFmStatus(raw: string): string {
+	const lines = raw.split("\n");
+	if (!lines[0] || lines[0].trim() !== "---") return "";
+	const end = lines.findIndex((l, i) => i > 0 && l.trim() === "---");
+	if (end < 0) return "";
+	for (let i = 1; i < end; i++) {
+		const m = lines[i].match(/^(\w+):\s*(.*)$/);
+		if (m && m[1] === "status") return m[2].trim().replace(/^["']|["']$/g, "");
+	}
+	return "";
 }
 
 // ---------- 编辑器宿主（Tauri 实现：Rust 命令读写图片/附件） ----------
@@ -223,6 +238,18 @@ opInput.addEventListener("change", () => {
 	void saveLook(currentColor, currentOpacity);
 });
 
+// ---------- 任务状态（写回 frontmatter status，浮窗/日历/Obsidian 三处同步） ----------
+const statusSel = document.getElementById("statusSel") as HTMLSelectElement;
+statusSel.addEventListener("change", () => {
+	void (async () => {
+		try {
+			lastSaved = await invoke<string>("float_save_status", { status: statusSel.value });
+		} catch (e) {
+			showErr("状态保存失败: " + (e instanceof Error ? e.message : String(e)));
+		}
+	})();
+});
+
 // ---------- 选中文字弹出的样式条（加粗/删除线/高亮/文字颜色） ----------
 // 显隐由编辑器内核的 onSelectionChange 驱动（固定便签底部，深色风见 CSS）
 const bubble = document.getElementById("bubble")!;
@@ -301,6 +328,7 @@ setInterval(() => {
 						opVal.textContent = currentOpacity + "%";
 					}
 					applyLook(currentColor, currentOpacity);
+					statusSel.value = parseFmStatus(raw) || "进行中";
 				}
 			}
 		} catch { /* 读失败忽略 */ }
@@ -357,6 +385,7 @@ void (async () => {
 		titleEl.textContent = title;
 		opInput.value = String(currentOpacity);
 		opVal.textContent = currentOpacity + "%";
+		statusSel.value = d.status || "进行中";
 		buildPalette();
 		applyLook(currentColor, currentOpacity);
 		editor = createFloatEditor(editorEl, d.body, editorHost);

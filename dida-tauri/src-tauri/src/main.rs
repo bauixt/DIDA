@@ -164,13 +164,40 @@ async fn dir_choose_root(app: AppHandle) -> Option<String> {
 	{
 		let mut s = state.settings.lock().unwrap();
 		s.data_root = root.clone();
+		s.touch_root_history();
 		s.save(&state.config_dir);
 	}
+	float::close_all_floats(&app);
 	files::start_watcher(app.clone(), p);
 	let _ = app.emit("notify", "数据根目录已设置");
 	// 通知前端重新拉取列表（启动时根目录为空，前端拿到的是空列表）
 	let _ = app.emit("files-changed", ());
 	Some(root)
+}
+
+/// 从历史列表切换数据根目录：校验文件夹存在 → 更新设置并记入历史 → 重启监视 → 通知前端刷新。
+/// 历史条目的删除走 settings_set（dataRootHistory 字段），本命令不负责。
+#[tauri::command]
+async fn dir_set_root(app: AppHandle, path: String) -> Result<Settings, String> {
+	let p = PathBuf::from(&path);
+	if !p.is_dir() {
+		return Err(format!("文件夹不存在：{path}"));
+	}
+	let state = app.state::<App>();
+	{
+		let mut s = state.settings.lock().unwrap();
+		if s.data_root.eq_ignore_ascii_case(&path) {
+			return Ok(s.clone());
+		}
+		s.data_root = path.clone();
+		s.touch_root_history();
+		s.save(&state.config_dir);
+	}
+	float::close_all_floats(&app);
+	files::start_watcher(app.clone(), p);
+	let _ = app.emit("files-changed", ());
+	let updated = state.settings.lock().unwrap().clone();
+	Ok(updated)
 }
 
 // ---------- 文件 CRUD（路径一律限定在根目录内） ----------
@@ -265,6 +292,7 @@ fn main() {
 			settings_set,
 			open_root,
 			dir_choose_root,
+			dir_set_root,
 			files_list,
 			dirs_list,
 			file_read,
@@ -276,6 +304,7 @@ fn main() {
 			float::float_init,
 			float::float_save_body,
 			float::float_save_look,
+			float::float_save_status,
 			float::float_rename,
 			float::float_read_raw,
 			float::float_find_image,
@@ -308,16 +337,16 @@ fn main() {
 					if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
 						let scale = window.scale_factor().unwrap_or(1.0);
 						let state = app.state::<App>();
+						let bounds = settings::Bounds {
+							x: Some(pos.x as f64 / scale),
+							y: Some(pos.y as f64 / scale),
+							width: size.width as f64 / scale,
+							height: size.height as f64 / scale,
+						};
 						let mut s = state.settings.lock().unwrap();
-						s.float_bounds.insert(
-							rel,
-							settings::Bounds {
-								x: Some(pos.x as f64 / scale),
-								y: Some(pos.y as f64 / scale),
-								width: size.width as f64 / scale,
-								height: size.height as f64 / scale,
-							},
-						);
+						s.float_bounds.insert(rel, bounds);
+						// 全新便签的默认落点：优先上次关闭的位置
+						s.last_closed_bounds = Some(bounds);
 						s.save(&state.config_dir);
 					}
 				}
@@ -357,6 +386,7 @@ fn main() {
 					{
 						let mut s = state.settings.lock().unwrap();
 						s.data_root = p.to_string_lossy().to_string();
+						s.touch_root_history();
 						s.save(&state.config_dir);
 					}
 					files::start_watcher(handle.clone(), p);

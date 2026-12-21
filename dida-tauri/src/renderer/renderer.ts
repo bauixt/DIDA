@@ -3,9 +3,11 @@
  */
 import type { DidaApi } from "./dida";
 import { appAlert, appConfirm, appPrompt } from "./dida";
-import { DEFAULT_MEMO_COLOR, isArchivedRel } from "../shared/types";
+import { DEFAULT_MEMO_COLOR, isArchivedRel, MEMO_STATUSES, todayStr } from "../shared/types";
 import { TaskIndexFs } from "./taskIndexFs";
 import { CalendarView } from "./calendarView";
+import { getVersion } from "@tauri-apps/api/app";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 
 declare const dida: DidaApi;
 
@@ -15,6 +17,8 @@ interface MemoCard {
 	title: string;
 	preview: string;
 	color: string;
+	/** 任务状态：未开始/进行中/已完成/已放弃（空 = 未设置） */
+	status: string;
 	/** 文件位于 _archive/ 收纳目录（路径即归档状态） */
 	archived: boolean;
 }
@@ -25,28 +29,39 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string): T =>
 let cards: MemoCard[] = [];
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
-/** 解析便签内容 → 卡片信息（frontmatter color + 首个非空正文行做预览） */
+/** 解析便签内容 → 卡片信息（frontmatter color/status + 首个非空正文行做预览） */
 function parseMemo(rel: string, mtime: number, content: string): MemoCard {
 	const lines = content.replace(/\r\n/g, "\n").split("\n");
 	let color = DEFAULT_MEMO_COLOR;
+	let status = "";
 	let bodyStart = 0;
 	if (lines[0]?.trim() === "---") {
 		const end = lines.findIndex((l, i) => i > 0 && l.trim() === "---");
 		if (end > 0) {
 			bodyStart = end + 1;
 			for (let i = 1; i < end; i++) {
-				const m = lines[i].match(/^color:\s*(.+)$/);
-				if (m) {
-					const c = m[1].trim().replace(/^["']|["']$/g, "");
-					if (c) color = c;
-				}
+				const m = lines[i].match(/^(\w+):\s*(.*)$/);
+				if (!m) continue;
+				const v = m[2].trim().replace(/^["']|["']$/g, "");
+				if (m[1] === "color" && v) color = v;
+				else if (m[1] === "status" && v) status = v;
 			}
 		}
 	}
 	const body = lines.slice(bodyStart);
 	const preview = body.map((l) => l.trim()).find((l) => l !== "") ?? "";
 	const title = rel.slice(rel.lastIndexOf("/") + 1).replace(/\.md$/i, "");
-	return { rel, mtime, title, preview, color, archived: isArchivedRel(rel) };
+	return { rel, mtime, title, preview, color, status, archived: isArchivedRel(rel) };
+}
+
+/** 状态中文 → 徽标样式类 */
+function statusClassOf(status: string): string {
+	switch (status) {
+		case "进行中": return "doing";
+		case "已完成": return "done";
+		case "已放弃": return "cancelled";
+		default: return "todo";
+	}
 }
 
 function fmtTime(ms: number): string {
@@ -105,7 +120,20 @@ function buildCard(c: MemoCard): HTMLElement {
 			${c.archived ? "" : '<a data-act="rename">改名</a>'}
 			<a data-act="delete">删除</a>
 		</div>`;
-	(el.querySelector(".t") as HTMLElement).textContent = c.title;
+	const tEl = el.querySelector(".t") as HTMLElement;
+	tEl.textContent = c.title;
+	// 状态徽标：无 status 的旧便签按默认「进行中」显示；点击徽标可改状态（写回 frontmatter）
+	const status = c.status || "进行中";
+	const badge = document.createElement("span");
+	badge.className = "status-badge status-" + statusClassOf(status);
+	badge.textContent = status;
+	badge.title = "点击修改状态";
+	badge.style.cursor = "pointer";
+	badge.addEventListener("click", (e) => {
+		e.stopPropagation();
+		openStatusMenu(c, status, badge);
+	});
+	tEl.appendChild(badge);
 	(el.querySelector(".p") as HTMLElement).textContent = c.preview;
 	(el.querySelector(".memo-check") as HTMLElement).addEventListener("click", (e) => {
 		e.stopPropagation();
@@ -174,6 +202,76 @@ async function deleteMemo(c: MemoCard): Promise<void> {
 	}
 }
 
+// ---------- 便签状态（点击卡片徽标改状态，写回 frontmatter status） ----------
+
+/** 替换/插入 frontmatter 的 status 行，保留其他键与正文（无 frontmatter 则前置一个） */
+function replaceFmStatus(content: string, status: string): string {
+	const crlf = content.includes("\r\n");
+	const lines = content.replace(/\r\n/g, "\n").split("\n");
+	if (lines[0] && lines[0].trim() === "---") {
+		const end = lines.findIndex((l, i) => i > 0 && l.trim() === "---");
+		if (end > 0) {
+			const out: string[] = [];
+			let wrote = false;
+			for (let i = 0; i < end; i++) {
+				const m = lines[i].match(/^(\w+):\s*(.*)$/);
+				if (m && m[1] === "status") {
+					if (!wrote) { out.push(`status: ${status}`); wrote = true; }
+					continue; // 跳过其余旧 status 行（去重）
+				}
+				out.push(lines[i]);
+			}
+			if (!wrote) out.push(`status: ${status}`); // frontmatter 里还没有 status → 闭 --- 前补上
+			out.push(...lines.slice(end)); // 闭 --- + 正文原样
+			const res = out.join("\n");
+			return crlf ? res.replace(/\n/g, "\r\n") : res;
+		}
+	}
+	return `---\nstatus: ${status}\n---\n` + content;
+}
+
+async function setStatus(c: MemoCard, status: string): Promise<void> {
+	try {
+		const content = await dida.readFile(c.rel);
+		await dida.writeFile(c.rel, replaceFmStatus(content, status));
+		await refresh();
+	} catch (e) {
+		await appAlert(`状态保存失败：${e instanceof Error ? e.message : String(e)}`);
+	}
+}
+
+function closeStatusMenu(): void {
+	document.getElementById("statusMenu")?.remove();
+}
+
+/** 在徽标下方弹出四态选择菜单 */
+function openStatusMenu(c: MemoCard, current: string, anchor: HTMLElement): void {
+	closeStatusMenu();
+	const menu = document.createElement("div");
+	menu.className = "status-menu";
+	menu.id = "statusMenu";
+	for (const s of MEMO_STATUSES) {
+		const item = document.createElement("div");
+		item.className = "status-menu-item" + (s === current ? " active" : "");
+		item.textContent = s;
+		item.addEventListener("click", (e) => {
+			e.stopPropagation();
+			closeStatusMenu();
+			if (s !== current) void setStatus(c, s);
+		});
+		menu.appendChild(item);
+	}
+	document.body.appendChild(menu);
+	const rect = anchor.getBoundingClientRect();
+	menu.style.left = Math.min(rect.left, window.innerWidth - 120) + "px";
+	menu.style.top = rect.bottom + 4 + "px";
+	// 点外部 / 滚动时关闭
+	setTimeout(() => {
+		document.addEventListener("click", closeStatusMenu, { once: true });
+		window.addEventListener("scroll", closeStatusMenu, { once: true });
+	}, 0);
+}
+
 async function refreshDirs(): Promise<void> {
 	const dirs = await dida.listDirs();
 	const sel = $("newDir") as HTMLSelectElement;
@@ -191,8 +289,10 @@ async function createMemo(): Promise<void> {
 	if (!name) return void appAlert("请先填便签名称");
 	const dir = ($("newDir") as HTMLSelectElement).value;
 	const rel = (dir ? dir + "/" : "") + name.replace(/[\\/:*?"<>|]/g, "-") + ".md";
+	// 初始化属性：创建时间 + 任务状态（计划完成时间由日历/弹层后续设置）
+	const content = `---\ncreated: ${todayStr()}\nstatus: 进行中\n---\n`;
 	try {
-		await dida.createFile(rel, "");
+		await dida.createFile(rel, content);
 		($("newName") as HTMLInputElement).value = "";
 		$("newPanel").classList.remove("open");
 		await refresh(); // 先刷新列表，浮窗失败也不影响列表
@@ -220,13 +320,101 @@ function applyTheme(theme: string): void {
 async function initSettings(): Promise<void> {
 	const s = await dida.getSettings();
 	$("rootPath").textContent = s.dataRoot;
+	$("rootPath").title = s.dataRoot;
 	$("setRoot").textContent = s.dataRoot;
 	$("setRoot").title = s.dataRoot;
+	renderRootHistory(s.dataRoot, s.dataRootHistory || []);
 	($("setHotkey") as HTMLInputElement).value = s.globalToggleHotkey ?? "";
 	($("setNewHotkey") as HTMLInputElement).value = s.globalNewMemoHotkey ?? "";
 	const theme = s.theme ?? "system";
 	($("setTheme") as HTMLSelectElement).value = theme;
 	applyTheme(theme);
+}
+
+/** 历史路径行构建（设置面板与顶部下拉共用）：点路径切换，× 移出列表（不动文件夹） */
+function buildHistoryRow(p: string, current: string): HTMLElement {
+	const row = document.createElement("div");
+	row.className = "rh-row" + (p === current ? " is-current" : "");
+	const path = document.createElement("span");
+	path.className = "rh-path";
+	path.textContent = p;
+	path.title = p;
+	path.onclick = () => void switchRoot(p);
+	const del = document.createElement("button");
+	del.className = "rh-del";
+	del.textContent = "×";
+	del.title = "从列表移除（不删除文件夹）";
+	del.onclick = () => void removeRootFromHistory(p);
+	row.appendChild(path);
+	row.appendChild(del);
+	return row;
+}
+
+/** 数据根目录历史列表（设置面板内） */
+function renderRootHistory(current: string, history: string[]): void {
+	const box = $("rootHistory");
+	box.innerHTML = "";
+	if (history.length === 0) {
+		const empty = document.createElement("div");
+		empty.className = "rh-empty";
+		empty.textContent = "（暂无历史路径，「更改…」选择后会自动记录）";
+		box.appendChild(empty);
+		return;
+	}
+	for (const p of history) box.appendChild(buildHistoryRow(p, current));
+}
+
+/** 顶部路径下拉：与设置面板同一数据源，就地切换 */
+async function renderRootDropdown(): Promise<void> {
+	const s = await dida.getSettings();
+	const box = $("rootDropdown");
+	box.innerHTML = "";
+	for (const p of s.dataRootHistory || []) box.appendChild(buildHistoryRow(p, s.dataRoot));
+	const browse = document.createElement("button");
+	browse.className = "rh-browse";
+	browse.textContent = "📂 浏览其他文件夹…";
+	browse.onclick = () =>
+		void (async () => {
+			$("rootDropdown").classList.remove("open");
+			const root = await dida.chooseRoot();
+			if (root) await afterRootChanged();
+		})();
+	box.appendChild(browse);
+}
+
+/** 根目录变化后的统一刷新：头部/设置显示 + 两处历史列表 */
+async function afterRootChanged(): Promise<void> {
+	const s = await dida.getSettings();
+	$("rootPath").textContent = s.dataRoot;
+	$("rootPath").title = s.dataRoot;
+	$("setRoot").textContent = s.dataRoot;
+	$("setRoot").title = s.dataRoot;
+	renderRootHistory(s.dataRoot, s.dataRootHistory || []);
+	void renderRootDropdown();
+}
+
+/** 切换到历史路径：后端校验文件夹存在并重启监视；files-changed 事件会触发列表与日历刷新 */
+async function switchRoot(path: string): Promise<void> {
+	try {
+		const s = await dida.setRoot(path);
+		$("rootDropdown").classList.remove("open");
+		$("rootPath").textContent = s.dataRoot;
+		$("rootPath").title = s.dataRoot;
+		$("setRoot").textContent = s.dataRoot;
+		$("setRoot").title = s.dataRoot;
+		renderRootHistory(s.dataRoot, s.dataRootHistory || []);
+		void renderRootDropdown();
+	} catch (e) {
+		await appAlert(`切换失败：${e instanceof Error ? e.message : String(e)}\n可从列表移除该路径。`);
+	}
+}
+
+async function removeRootFromHistory(path: string): Promise<void> {
+	const s = await dida.getSettings();
+	const next = (s.dataRootHistory || []).filter((p) => p !== path);
+	const updated = await dida.setSettings({ dataRootHistory: next });
+	renderRootHistory(updated.dataRoot, updated.dataRootHistory || []);
+	void renderRootDropdown();
 }
 
 /** 快捷键录入框：只响应按键组合，不支持打字。Backspace/Delete 清空。 */
@@ -293,6 +481,23 @@ function bind(): void {
 		const root = await dida.chooseRoot();
 		if (root) await initSettings();
 	});
+	// 顶部路径点击 → 就地弹出历史下拉（切换/移除/浏览新文件夹）
+	$("rootPath").addEventListener("click", () => {
+		const dd = $("rootDropdown");
+		const willOpen = !dd.classList.contains("open");
+		$("newPanel").classList.remove("open");
+		$("settingsPanel").classList.remove("open");
+		if (willOpen) void renderRootDropdown();
+		dd.classList.toggle("open", willOpen);
+	});
+	// 点下拉/路径以外任意处关闭下拉
+	document.addEventListener("mousedown", (e) => {
+		const dd = $("rootDropdown");
+		if (!dd.classList.contains("open")) return;
+		const t = e.target as HTMLElement;
+		if (t.closest("#rootDropdown") || t.closest("#rootPath")) return;
+		dd.classList.remove("open");
+	});
 	$("btnSaveHotkey").addEventListener("click", async () => {
 		const acc = ($("setHotkey") as HTMLInputElement).value.trim();
 		await dida.setSettings({ globalToggleHotkey: acc });
@@ -328,6 +533,11 @@ const taskIndex = new TaskIndexFs();
 
 void (async () => {
 	bind();
+	// 版本号显示在系统窗口标题栏（跟随 tauri.conf.json 的 version）。
+	// 注意：Tauri 里 document.title 不会同步到系统标题栏，必须用窗口 API setTitle。
+	try {
+		await getCurrentWindow().setTitle("DIDA v" + (await getVersion()));
+	} catch { /* 读取失败忽略 */ }
 	await initSettings();
 	await refresh();
 	await taskIndex.build();

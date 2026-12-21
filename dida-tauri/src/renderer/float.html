@@ -58,6 +58,10 @@
   }
   #tools .swatch.active { border-color: #333; }
   #tools .oprow { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #444; }
+  #tools #statusSel {
+    width: 100%; border: 1px solid rgba(0,0,0,0.15); border-radius: 4px;
+    padding: 3px 4px; font-size: 12px; background: #fff; color: #222; cursor: pointer;
+  }
   #tools input[type="range"] { flex: 1; }
   #tools .lbl { font-size: 11px; color: #666; margin-bottom: -4px; }
   #close { font-size: 16px; }
@@ -144,10 +148,13 @@
   /* 有序列表序号按"连续 md-oli 段"重新计数：任何非 md-oli 行都重置计数器 */
   #editor { counter-reset: mdoli; }
   #editor .cm-line:not(.md-oli) { counter-reset: mdoli; }
-  #editor .md-hr {
-    display: block; border-top: 1px solid rgba(128, 128, 128, 0.55);
-    padding: 7px 0; height: 0; user-select: none; width: 100%;
-    box-sizing: content-box;
+  /* 分割线：用 line decoration 的 ::before 画横线（不用 block widget，避免撑出幻影空行）。
+     空行自身高度归零，横线上下留少量间距、贴紧下文 */
+  #editor .cm-line.md-hr-line { line-height: 0; user-select: none; }
+  #editor .cm-line.md-hr-line::before {
+    content: ""; display: block;
+    border-top: 1px solid rgba(128, 128, 128, 0.55);
+    margin: 5px 0 2px;
   }
   #editor .md-b { font-weight: 700; }
   #editor .md-s { text-decoration: line-through; opacity: 0.8; }
@@ -174,6 +181,13 @@
     <div class="row" id="palette"></div>
     <div class="lbl">透明度 <span id="opval">80%</span></div>
     <div class="oprow"><input type="range" id="opacity" min="30" max="100" step="5" value="80"></div>
+    <div class="lbl">任务状态</div>
+    <select id="statusSel">
+      <option value="未开始">未开始</option>
+      <option value="进行中">进行中</option>
+      <option value="已完成">已完成</option>
+      <option value="已放弃">已放弃</option>
+    </select>
   </div>
   <div id="editor" spellcheck="false"></div>
   <div id="bubble">
@@ -191,6 +205,6 @@
   </div>
   <div id="lightbox"><img id="lightboximg" src=""></div>
   </div>
-<script src="./float.js?v=7"></script>
+<script src="./float.js?v=14"></script>
 </body>
 </html>

@@ -41,10 +41,15 @@
     position: sticky; top: 0; z-index: 10;
   }
   header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header h1 .ver {
+    font-size: 11px; font-weight: 400; color: var(--sub); margin-left: 6px;
+  }
   header .root {
     color: var(--sub); font-size: 12px; flex: 1;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    cursor: pointer;
   }
+  header .root:hover { color: var(--accent); }
   button {
     border: 1px solid var(--line); background: var(--card); color: var(--text);
     border-radius: 8px; padding: 6px 14px; font-size: 13px; cursor: pointer;
@@ -66,6 +71,41 @@
     background: var(--card); color: var(--text);
   }
   #newPanel input { flex: 1; }
+  /* 设置面板：数据根目录历史列表（点选切换 / × 移出列表） */
+  .root-history {
+    display: flex; flex-direction: column; gap: 4px;
+    margin: 2px 0 4px;
+  }
+  .root-history .rh-row {
+    display: flex; align-items: center; gap: 6px; font-size: 12px;
+    border: 1px solid var(--line); border-radius: 6px;
+    padding: 4px 8px; background: var(--bg);
+  }
+  .root-history .rh-row.is-current { border-color: var(--accent); }
+  .root-history .rh-path {
+    flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    cursor: pointer; color: var(--text);
+  }
+  .root-history .rh-path:hover { color: var(--accent); }
+  .root-history .rh-del {
+    border: none; background: none; cursor: pointer; padding: 0 2px;
+    color: var(--sub); font-size: 13px; line-height: 1;
+  }
+  .root-history .rh-del:hover { color: #c0392b; }
+  .root-history .rh-empty { font-size: 12px; color: var(--sub); }
+  /* 顶部路径下拉：点击 header 路径直接切换根目录（挂在 header 下沿） */
+  #rootDropdown {
+    display: none; position: absolute; top: 100%; left: 200px; z-index: 60;
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28); padding: 8px;
+    min-width: 280px; max-width: 70vw; margin-top: 4px;
+  }
+  #rootDropdown.open { display: flex; }
+  #rootDropdown .rh-browse {
+    border: none; background: none; text-align: left; cursor: pointer;
+    color: var(--sub); font-size: 12px; padding: 4px 6px; border-radius: 4px;
+  }
+  #rootDropdown .rh-browse:hover { color: var(--accent); background: var(--bg); }
   /* 卡片流 */
   #grid {
     display: grid;
@@ -116,6 +156,24 @@
   .archived-bar .ab-arrow { display: inline-block; font-size: 11px; transition: transform 0.15s; }
   .archived-bar.is-open .ab-arrow { transform: rotate(90deg); }
   .memo-card .t { font-weight: 600; font-size: 14px; }
+  /* 便签任务状态徽标（未开始/进行中/已完成/已放弃） */
+  .memo-card .status-badge {
+    display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 8px;
+    font-size: 10px; font-weight: 500; line-height: 16px; vertical-align: 1px;
+  }
+  .memo-card .status-badge.status-todo { background: rgba(127,127,127,0.15); color: var(--sub); }
+  .memo-card .status-badge.status-doing { background: rgba(59,130,246,0.16); color: #3b82f6; }
+  .memo-card .status-badge.status-done { background: rgba(46,204,113,0.16); color: #27ae60; }
+  .memo-card .status-badge.status-cancelled { background: rgba(127,127,127,0.12); color: var(--sub); text-decoration: line-through; }
+  /* 卡片状态徽标的四态选择菜单（fixed 定位，点外部/滚动关闭） */
+  .status-menu {
+    position: fixed; z-index: 100; background: var(--card);
+    border: 1px solid var(--line); border-radius: 8px; padding: 4px;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.18); display: flex; flex-direction: column; min-width: 96px;
+  }
+  .status-menu-item { padding: 6px 12px; font-size: 12px; border-radius: 5px; cursor: pointer; color: var(--text); }
+  .status-menu-item:hover { background: var(--bg); }
+  .status-menu-item.active { color: var(--accent); font-weight: 600; }
   .memo-card .p {
     color: var(--sub); font-size: 12px; flex: 1;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
@@ -243,6 +301,21 @@
     background: var(--background-secondary); border: 1px solid var(--background-modifier-border);
     border-radius: 4px; color: var(--text-normal); font-size: 12px; padding: 2px 4px;
   }
+  .dida-cal-popup-row select,
+  .dida-cal-popup-row input[type="time"] {
+    background: var(--background-secondary); border: 1px solid var(--background-modifier-border);
+    border-radius: 4px; color: var(--text-normal); font-size: 12px; padding: 2px 4px;
+  }
+  .dida-cal-popup-row input[type="time"] { width: 74px; }
+  /* 卡片任务正文编辑（弹层内多行文本框） */
+  .dida-cal-popup-body {
+    width: 100%; box-sizing: border-box; resize: vertical; min-height: 56px;
+    background: var(--background-secondary); border: 1px solid var(--background-modifier-border);
+    border-radius: 4px; color: var(--text-normal); font-size: 12px; line-height: 1.5;
+    padding: 4px 6px; font-family: inherit;
+  }
+  .dida-cal-popup-body:focus { outline: none; border-color: var(--interactive-accent); }
+  .dida-cal-popup-hint { font-size: 11px; color: var(--text-muted); }
   .dida-cal-popup-btns { display: flex; justify-content: flex-end; gap: 6px; }
   .dida-cal-popup-btns button {
     border: 1px solid var(--background-modifier-border); border-radius: 4px;
@@ -272,6 +345,9 @@
   .dida-week-col { flex: 1; position: relative; border-left: 1px solid var(--background-modifier-border); }
   .dida-week-col.is-today { background: color-mix(in srgb, var(--interactive-accent) 5%, transparent); }
   .dida-week-col.is-drop-target { background: color-mix(in srgb, var(--interactive-accent) 12%, transparent); }
+  /* 鼠标拖拽浮影（自绘 ghost 方案，替代 WebView2 下不可靠的 HTML5 拖放） */
+  .dida-drag-ghost { position: fixed; z-index: 1000; pointer-events: none; opacity: 0.85; margin: 0; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); }
+  body.dida-dragging { user-select: none; -webkit-user-select: none; cursor: grabbing; }
   .dida-week-slot { height: 44px; border-bottom: 1px solid var(--background-modifier-border); box-sizing: border-box; cursor: cell; }
   .dida-week-block {
     position: absolute; background: color-mix(in srgb, var(--list-color) 22%, transparent);
@@ -304,51 +380,54 @@
     <button data-tab="calendar">日历</button>
   </nav>
   <span class="root" id="rootPath"></span>
+  <div class="root-history" id="rootDropdown"></div>
   <button id="btnNew">新建便签</button>
   <button id="btnOpenRoot" title="打开笔记存储文件夹">📂 文件夹</button>
   <button id="btnToggleFloats">显隐浮窗</button>
   <button id="btnSettings">设置</button>
 </header>
 <main>
+  <div id="newPanel">
+    <select id="newDir"></select>
+    <input id="newName" placeholder="便签名称（如：购物清单）" />
+    <button class="primary" id="btnCreate">创建</button>
+  </div>
+  <div id="settingsPanel">
+    <div class="row">
+      <label>数据根目录</label>
+      <span class="path" id="setRoot"></span>
+      <button id="btnChooseRoot">更改…</button>
+    </div>
+    <div class="root-history" id="rootHistory"></div>
+    <div class="hint">点击历史路径直接切换；× 只把路径从列表移除，不删除磁盘上的文件夹。</div>
+    <div class="row">
+      <label>浮窗显隐快捷键</label>
+      <input id="setHotkey" placeholder="如 Alt+Shift+Q" />
+      <button class="primary" id="btnSaveHotkey">保存</button>
+    </div>
+    <div class="hint">在<b>任何应用</b>里按下这个键，会一键显示/隐藏全部便签浮窗（不用切回本程序）。留空保存 = 停用。</div>
+    <div class="row">
+      <label>快捷新建便签</label>
+      <input id="setNewHotkey" placeholder="如 Alt+Shift+N" />
+      <button class="primary" id="btnSaveNewHotkey">保存</button>
+    </div>
+    <div class="hint">在<b>任何应用</b>里按下这个键，会立即新建一张便签并弹出置顶浮窗，直接开始输入（自动命名，如「便签-0924-195301」）。留空保存 = 停用。</div>
+    <div class="row">
+      <label>外观</label>
+      <select id="setTheme">
+        <option value="system">跟随系统</option>
+        <option value="dark">深色</option>
+        <option value="light">浅色</option>
+      </select>
+    </div>
+    <div class="hint">默认跟随系统深浅色；选择深色/浅色后锁定，不再随系统切换。</div>
+  </div>
   <div id="view-memos" class="view active">
-    <div id="newPanel">
-      <select id="newDir"></select>
-      <input id="newName" placeholder="便签名称（如：购物清单）" />
-      <button class="primary" id="btnCreate">创建</button>
-    </div>
-    <div id="settingsPanel">
-      <div class="row">
-        <label>数据根目录</label>
-        <span class="path" id="setRoot"></span>
-        <button id="btnChooseRoot">更改…</button>
-      </div>
-      <div class="row">
-        <label>浮窗显隐快捷键</label>
-        <input id="setHotkey" placeholder="如 Alt+Shift+Q" />
-        <button class="primary" id="btnSaveHotkey">保存</button>
-      </div>
-      <div class="hint">在<b>任何应用</b>里按下这个键，会一键显示/隐藏全部便签浮窗（不用切回本程序）。留空保存 = 停用。</div>
-      <div class="row">
-        <label>快捷新建便签</label>
-        <input id="setNewHotkey" placeholder="如 Alt+Shift+N" />
-        <button class="primary" id="btnSaveNewHotkey">保存</button>
-      </div>
-      <div class="hint">在<b>任何应用</b>里按下这个键，会立即新建一张便签并弹出置顶浮窗，直接开始输入（自动命名，如「便签-0924-195301」）。留空保存 = 停用。</div>
-      <div class="row">
-        <label>外观</label>
-        <select id="setTheme">
-          <option value="system">跟随系统</option>
-          <option value="dark">深色</option>
-          <option value="light">浅色</option>
-        </select>
-      </div>
-      <div class="hint">默认跟随系统深浅色；选择深色/浅色后锁定，不再随系统切换。</div>
-    </div>
     <div id="grid"></div>
     <div id="empty" style="display:none">还没有便签，点右上角「新建便签」创建一张</div>
   </div>
   <div id="view-calendar" class="view"></div>
 </main>
-<script src="./renderer.js?v=8"></script>
+<script src="./renderer.js?v=18"></script>
 </body>
 </html>

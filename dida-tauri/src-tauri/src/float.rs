@@ -3,13 +3,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use base64::Engine;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 use crate::memo;
 use crate::{files, App};
@@ -27,6 +25,8 @@ pub struct FloatData {
 	pub color: String,
 	pub opacity: u32,
 	pub body: String,
+	/// 任务状态（未开始/进行中/已完成/已放弃），空 = 未设置（前端按默认「进行中」显示）
+	pub status: String,
 }
 
 pub struct FloatState {
@@ -34,8 +34,6 @@ pub struct FloatState {
 	pub init: Mutex<HashMap<String, FloatData>>,
 	/// label → rel（关闭存 bounds、正文/外观/改名命令都靠它反查）
 	pub rel_by_label: Mutex<HashMap<String, String>>,
-	/// 无位置记忆时级联偏移，避免新浮窗完全重叠
-	pub cascade: AtomicU32,
 }
 
 impl FloatState {
@@ -43,7 +41,6 @@ impl FloatState {
 		Self {
 			init: Mutex::new(HashMap::new()),
 			rel_by_label: Mutex::new(HashMap::new()),
-			cascade: AtomicU32::new(0),
 		}
 	}
 
@@ -86,6 +83,77 @@ fn read_memo(abs: &Path) -> String {
 		.replace("\r\n", "\n")
 }
 
+/// 文件系统创建时间 → 本地日期 YYYY-MM-DD（取不到返回空串）
+fn file_created_str(abs: &Path) -> String {
+	std::fs::metadata(abs)
+		.and_then(|md| md.created())
+		.ok()
+		.map(|ct| {
+			let dt: chrono::DateTime<chrono::Local> = ct.into();
+			dt.format("%Y-%m-%d").to_string()
+		})
+		.unwrap_or_default()
+}
+
+/// 主显示器靠右、上下居中的默认落点（逻辑坐标；取不到显示器时退回左上角）
+fn right_center(app: &AppHandle, w: f64, h: f64) -> (f64, f64) {
+	let Ok(Some(m)) = app.primary_monitor() else {
+		return (120.0, 120.0);
+	};
+	let sf = m.scale_factor();
+	let mw = m.size().width as f64 / sf;
+	let mh = m.size().height as f64 / sf;
+	let mx = m.position().x as f64 / sf;
+	let my = m.position().y as f64 / sf;
+	let margin = 48.0;
+	(mx + (mw - w - margin).max(margin), my + (mh - h) / 2.0)
+}
+
+/// 浮窗落点优先级：该便签自己的位置记忆 > 上次关闭的浮窗位置 > 屏幕靠右居中。
+/// 返回逻辑坐标与尺寸。
+fn spawn_rect(app: &AppHandle, rel: &str) -> (f64, f64, f64, f64) {
+	let state = app.state::<App>();
+	let (per_rel, last_closed) = {
+		let s = state.settings.lock().unwrap();
+		(s.float_bounds.get(rel).copied(), s.last_closed_bounds)
+	};
+	let (x, y, w, h) = match per_rel {
+		Some(b) => (b.x, b.y, b.width, b.height),
+		None => match last_closed {
+			Some(b) => (b.x, b.y, DEFAULT_W, DEFAULT_H),
+			None => {
+				let (x, y) = right_center(app, DEFAULT_W, DEFAULT_H);
+				(Some(x), Some(y), DEFAULT_W, DEFAULT_H)
+			}
+		},
+	};
+	match (x, y) {
+		(Some(x), Some(y)) => (x, y, w, h),
+		// 旧数据缺 x/y（理论上不会出现）：位置退一级，尺寸保留
+		_ => {
+			let (fx, fy) = match last_closed {
+				Some(b) => (b.x.unwrap_or(120.0), b.y.unwrap_or(120.0)),
+				None => right_center(app, w, h),
+			};
+			(fx, fy, w, h)
+		}
+	}
+}
+
+/// 切换数据根目录时调用：关闭全部便签浮窗。
+/// 浮窗只记相对路径、按当前根目录解析绝对路径；不关掉的话，
+/// 切到另一个也有同名文件的文件夹时浮窗会"变脸"，甚至可能把输入写进别的文件夹。
+/// 关闭走正常 close 流程，位置记忆照常落盘，切回来原位置恢复。
+pub fn close_all_floats(app: &AppHandle) {
+	let floats = app.state::<FloatState>();
+	let labels: Vec<String> = floats.rel_by_label.lock().unwrap().keys().cloned().collect();
+	for label in labels {
+		if let Some(win) = app.get_webview_window(&label) {
+			let _ = win.close();
+		}
+	}
+}
+
 /// 创建/唤起一张便签浮窗（命令与快捷键共用）。
 /// 注意：内部会阻塞等待窗口创建完成，绝不能在主线程调用
 /// （同步命令跑在主线程，会把 WebviewWindowBuilder::build() 死锁）——
@@ -106,6 +174,14 @@ pub fn show_float(app: &AppHandle, rel: String) -> Result<(), String> {
 	}
 	let raw = read_memo(&abs);
 	let m = memo::parse(&raw);
+	// 创建时间：frontmatter 无则回填文件系统创建时间（属性交给 Obsidian 查看，浮窗不展示）
+	if m.created.is_none() {
+		let c = file_created_str(&abs);
+		if !c.is_empty() {
+			let out = memo::set_meta(&raw, &c, "", "", "");
+			let _ = std::fs::write(&abs, &out);
+		}
+	}
 	// 外观优先级：frontmatter > 设置里记住的最近外观 > 默认
 	let (color, opacity) = {
 		let st = app.state::<App>();
@@ -124,27 +200,7 @@ pub fn show_float(app: &AppHandle, rel: String) -> Result<(), String> {
 		.trim_end_matches(".md")
 		.to_string();
 
-	let (x, y, w, h) = {
-		let st = app.state::<App>();
-		let s = st.settings.lock().unwrap();
-		match s.float_bounds.get(&rel) {
-			Some(b) => (
-				b.x.unwrap_or(120.0),
-				b.y.unwrap_or(120.0),
-				b.width,
-				b.height,
-			),
-			None => {
-				let c = floats.cascade.fetch_add(1, Ordering::Relaxed) % 6;
-				(
-					120.0 + 28.0 * c as f64,
-					120.0 + 28.0 * c as f64,
-					DEFAULT_W,
-					DEFAULT_H,
-				)
-			}
-		}
-	};
+	let (x, y, w, h) = spawn_rect(app, &rel);
 
 	let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("float.html".into()))
 		.title(&title)
@@ -170,7 +226,14 @@ pub fn show_float(app: &AppHandle, rel: String) -> Result<(), String> {
 		.init
 		.lock()
 		.unwrap()
-		.insert(label.clone(), FloatData { rel: rel.clone(), title, color, opacity, body: m.body });
+		.insert(label.clone(), FloatData {
+			rel: rel.clone(),
+			title,
+			color,
+			opacity,
+			body: m.body,
+			status: m.status.clone().unwrap_or_default(),
+		});
 	floats.rel_by_label.lock().unwrap().insert(label, rel.clone());
 
 	// 记住最近打开的便签（显隐快捷键无浮窗时开它）
@@ -238,6 +301,24 @@ pub fn float_save_look(
 		opacity: Some(opacity),
 	};
 	s.save(&state.config_dir);
+	Ok(out)
+}
+
+/// 保存任务状态：只重写 frontmatter 的 status，保留其他属性与正文。返回写盘后的完整内容
+#[tauri::command]
+pub fn float_save_status(app: AppHandle, window: WebviewWindow, status: String) -> Result<String, String> {
+	let rel = rel_of_window(&app, &window)?;
+	let abs = checked_abs(&app, &rel)?;
+	let raw = read_memo(&abs);
+	let m = memo::parse(&raw);
+	let out = memo::set_meta(
+		&raw,
+		m.created.as_deref().unwrap_or(""),
+		m.due.as_deref().unwrap_or(""),
+		m.time.as_deref().unwrap_or(""),
+		&status,
+	);
+	std::fs::write(&abs, &out).map_err(|e| format!("状态保存失败: {e}"))?;
 	Ok(out)
 }
 
@@ -505,7 +586,10 @@ pub async fn float_quick_create(app: AppHandle) -> Result<(), String> {
 		rel = format!("{name}-{i}.md");
 		i += 1;
 	}
-	std::fs::write(Path::new(&root).join(&rel), "").map_err(|e| format!("创建失败: {e}"))?;
+	// 初始化属性：创建时间 + 任务状态（计划完成时间由日历/弹层后续设置）
+	let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+	let content = format!("---\ncreated: {today}\nstatus: 进行中\n---\n");
+	std::fs::write(Path::new(&root).join(&rel), content).map_err(|e| format!("创建失败: {e}"))?;
 	show_float(&app, rel)
 }
 

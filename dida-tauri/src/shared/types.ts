@@ -3,13 +3,23 @@
  * 卡片统一模型（M3）：首行 Tasks 语法（完成/日期/时段）+ 正文 + frontmatter（外观）。
  */
 
+export type TaskKind = "line" | "memo";
+
+/** 任务四态（中文值，直接写进 frontmatter status） */
+export const MEMO_STATUSES = ["未开始", "进行中", "已完成", "已放弃"] as const;
+export type MemoStatus = (typeof MEMO_STATUSES)[number];
+
 export interface TaskItem {
-	/** 唯一标识：`${filePath}:${lineIndex}` */
+	/** 唯一标识：任务行 = `${filePath}:${lineIndex}`；便签任务 = `${filePath}#memo` */
 	id: string;
 	filePath: string;
+	/** 任务行的行号（0 起）；便签任务（frontmatter 级）为 -1 */
 	lineIndex: number;
 	title: string;
+	/** 完成态（便签任务 = status === "已完成"） */
 	done: boolean;
+	/** 四态；任务行任务由 done 推导（未开始/已完成） */
+	status: MemoStatus;
 	/** 到期日 YYYY-MM-DD，无则为 null（不出现在日历） */
 	dueDate: string | null;
 	/** 时间段 HH:mm，无则为 null（全天任务） */
@@ -19,6 +29,15 @@ export interface TaskItem {
 	completionDate: string | null;
 	/** 清单名 = 上级文件夹名，根目录文件为 "Inbox" */
 	listName: string;
+	/** 解析时的原始行快照（便签任务为空串） */
+	rawLine: string;
+	/** 来源：任务行 / 便签属性 */
+	kind: TaskKind;
+}
+
+/** 是否「结束态」（已完成或已放弃）：日历划线置灰，被「隐藏已完成」一并过滤 */
+export function isTaskEnded(t: TaskItem): boolean {
+	return t.status === "已完成" || t.status === "已放弃";
 }
 
 export interface MemoItem {

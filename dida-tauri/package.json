@@ -1,11 +1,12 @@
 {
   "name": "dida-tauri",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.5",
   "description": "DIDA（Tauri 版）：本地日历任务 + 便签（Markdown 数据，无云）",
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit",
+    "test": "node scripts/regression.test.mjs",
     "dev": "npm run build && tauri dev",
     "tauri": "tauri"
   },

@@ -80,17 +80,6 @@ export function createFloatEditor(mount: HTMLElement, initial: string, host: Flo
 
 	// ---------- 挂件 ----------
 
-	class HrWidget extends WidgetType {
-		toDOM(): HTMLElement {
-			const el = document.createElement("span");
-			el.className = "md-hr";
-			return el;
-		}
-		ignoreEvent(): boolean {
-			return false;
-		}
-	}
-
 	class ImgWidget extends WidgetType {
 		constructor(
 			readonly name: string,
@@ -178,7 +167,17 @@ export function createFloatEditor(mount: HTMLElement, initial: string, host: Flo
 			const line = doc.line(i);
 			const text = line.text;
 			if (text === "---") {
-				builder.add(line.from, line.to, Decoration.replace({ widget: new HrWidget() }));
+				// 光标在分割线行时显示 --- 原文便于编辑；离开后渲染成横线。
+				// 关键：用 line decoration 的 ::before 画横线，而不是 block widget。
+				// block widget（display:block 的挂件）会把分割线行撑成「横线 + 一个幻影空行」，
+				// 导致分割线下面第一行无法输入、文字落到再下一行。
+				const onHr = view.state.doc.lineAt(view.state.selection.main.head).number === i;
+				if (!onHr) {
+					// 注意顺序：line decoration 必须先于同位置的 replace/point decoration 加入，
+					// 否则 RangeSetBuilder 报 "Ranges must be added sorted by 'from' position and 'startSide'"。
+					builder.add(line.from, line.from, Decoration.line({ class: "md-hr-line" }));
+					builder.add(line.from, line.to, Decoration.replace({}));
+				}
 				continue;
 			}
 			let contentFrom = line.from;
@@ -188,10 +187,14 @@ export function createFloatEditor(mount: HTMLElement, initial: string, host: Flo
 			const om = /^(\d{1,9})\. /.exec(text);
 			const lineClass = hm ? "md-h" + hm[1].length : lim ? "md-li" : om ? "md-oli" : "";
 			if (lineClass) builder.add(line.from, line.from, Decoration.line({ class: lineClass }));
-			if (hm) {
+		if (hm) {
+			// 光标在标题行时保留 # 标记显示，方便编辑层级；否则隐藏标记
+			const onHeading = view.state.doc.lineAt(view.state.selection.main.head).number === i;
+			if (!onHeading) {
 				builder.add(line.from, line.from + hm[1].length + 1, Decoration.replace({}));
-				contentFrom = line.from + hm[1].length + 1;
-			} else if (lim) {
+			}
+			contentFrom = line.from + hm[1].length + 1;
+		} else if (lim) {
 				builder.add(line.from, line.from + 2, Decoration.replace({}));
 				contentFrom = line.from + 2;
 			} else if (om) {
@@ -213,6 +216,7 @@ export function createFloatEditor(mount: HTMLElement, initial: string, host: Flo
 				if (
 					u.docChanged ||
 					u.viewportChanged ||
+					u.selectionSet ||
 					u.transactions.some((tr) => tr.effects.some((e) => e.is(refreshImg)))
 				) {
 					this.decorations = buildDecorations(u.view);
@@ -249,6 +253,25 @@ export function createFloatEditor(mount: HTMLElement, initial: string, host: Flo
 				scrollIntoView: true,
 			});
 		}
+		return true;
+	}
+
+	// 行内闭合标记回车：光标后紧跟 </span> / ** / ~~ / == 时，把换行挪到闭合标记之后。
+	// 否则回车会把 </span> 挤到下一行，span 跨行后单行渲染失效、露出原始标记文本。
+	function inlineEnter(view: EditorView): boolean {
+		const sel = view.state.selection.main;
+		if (!sel.empty) return false;
+		const pos = sel.head;
+		const line = view.state.doc.lineAt(pos);
+		const after = view.state.doc.sliceString(pos, line.to);
+		const m = /^(<\/span>|\*\*|~~|==)/.exec(after);
+		if (!m) return false;
+		const insertAt = pos + m[1].length;
+		view.dispatch({
+			changes: { from: insertAt, to: insertAt, insert: "\n" },
+			selection: { anchor: insertAt + 1 },
+			scrollIntoView: true,
+		});
 		return true;
 	}
 
@@ -310,6 +333,22 @@ export function createFloatEditor(mount: HTMLElement, initial: string, host: Flo
 		return true;
 	}
 
+	// 分割线自动换行：光标在 --- 行尾输入非 '-' 字符时，先换行再插入，
+	// 避免文字拼在 --- 后面变成 "---xxx"（用户想在横线下面打字）。
+	const hrAutoNewline = EditorView.inputHandler.of((view, from, to, text) => {
+		if (text === "-") return false;
+		const line = view.state.doc.lineAt(from);
+		if (line.text === "---" && from === line.to && to === line.to) {
+			view.dispatch({
+				changes: { from: line.to, to: line.to, insert: "\n" + text },
+				selection: { anchor: line.to + 1 + text.length },
+				scrollIntoView: true,
+			});
+			return true;
+		}
+		return false;
+	});
+
 	// ---------- 组装 ----------
 
 	const view = new EditorView({
@@ -318,10 +357,15 @@ export function createFloatEditor(mount: HTMLElement, initial: string, host: Flo
 			doc: initial,
 			extensions: [
 				history(),
-				keymap.of([{ key: "Enter", run: listEnter }, { key: "Backspace", run: listBackspace }]),
+				keymap.of([
+				{ key: "Enter", run: listEnter },
+				{ key: "Enter", run: inlineEnter },
+				{ key: "Backspace", run: listBackspace },
+			]),
 				keymap.of([...defaultKeymap, ...historyKeymap]),
 				EditorView.lineWrapping,
 				mdPlugin,
+				hrAutoNewline,
 				EditorView.updateListener.of((u) => {
 					if (u.docChanged) host.onDocChange();
 					if (u.startState.selection !== u.state.selection || u.docChanged) {

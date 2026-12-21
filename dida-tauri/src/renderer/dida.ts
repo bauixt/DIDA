@@ -7,6 +7,8 @@ import { listen } from "@tauri-apps/api/event";
 
 export interface DidaSettings {
 	dataRoot: string;
+	/** 历史打开过的数据根目录（最近在前） */
+	dataRootHistory: string[];
 	globalToggleHotkey: string;
 	globalNewMemoHotkey: string;
 	/** 主窗口外观主题："dark" | "light" | "system"（跟随系统） */
@@ -22,6 +24,8 @@ export interface DidaApi {
 	getSettings(): Promise<DidaSettings>;
 	setSettings(patch: Partial<DidaSettings>): Promise<DidaSettings>;
 	chooseRoot(): Promise<string | null>;
+	/** 从历史列表切换数据根目录（校验存在，返回最新设置） */
+	setRoot(path: string): Promise<DidaSettings>;
 	listFiles(): Promise<FileEntry[]>;
 	listDirs(): Promise<string[]>;
 	readFile(rel: string): Promise<string>;
@@ -43,6 +47,7 @@ export const dida: DidaApi = {
 	getSettings: () => invoke("settings_get"),
 	setSettings: (patch) => invoke("settings_set", { patch }),
 	chooseRoot: () => invoke("dir_choose_root"),
+	setRoot: (path) => invoke("dir_set_root", { path }),
 	listFiles: () => invoke("files_list"),
 	listDirs: () => invoke("dirs_list"),
 	readFile: (rel) => invoke("file_read", { rel }),
